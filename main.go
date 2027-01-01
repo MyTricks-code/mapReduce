@@ -110,18 +110,22 @@ func ReduceFunc(key string, value []int) keyValue{
 // total reduce control. its job is to reduce output of all group to a single map of key,final result
 // takes input from groups channel apply reducer and return final map
 type Reducer func(key string, value []int) keyValue
-func Collector(reduce Reducer, groups <-chan[]map[string][]int) map[string]int{
-	res:=make(map[string]int)
-	for fg:=range(groups){
-		for _,m:=range(fg){
-			for k,v:=range(m){
-				combine:=reduce(k,v)
-				res[k]+=combine.value
-			}	
+func Collector(reduce Reducer, groups <-chan []map[string][]int, res chan<- map[string]int, mu *sync.Mutex) {
+	defer close(res)
+	out := make(map[string]int)
+	for fg := range groups {
+		for _, m := range fg {
+			for k, v := range m {
+				combined := reduce(k, v)
+				mu.Lock()
+				out[k] += combined.value
+				mu.Unlock()
+			}
 		}
 	}
-	return  res;
+	res <- out
 }
+
 
 func main(){
 	docs := map[string]string{
@@ -129,8 +133,6 @@ func main(){
 		"doc2": "RPCs fail, retries duplicate work, and partitions split the map.",
 		"doc3": "Map, reduce, partition, reduce! Deterministic keys keep tests sane.",
 	}
-	res := make(map[string]int)
-	
 
 	bucketsIn:=make(chan []keyValue)
 	go func(){
@@ -153,24 +155,32 @@ func main(){
 	groups:=make(chan[]map[string][]int)
 	go Group(bucketsOut,groups)
 
-	
-	crt:=Collector(ReduceFunc,groups)
-	for k, v := range crt {
-	res[k] += v
+	res:=make(chan map[string]int)
+	var mu sync.Mutex
+	go Collector(ReduceFunc,groups, res, &mu)
+
+	const R = 3
+	const K = 5
+	finalMap := <-res
+
+	keys := make([]string, 0, len(finalMap))
+	for k := range finalMap {
+		keys = append(keys, k)
 	}
-	keys:=make([]string,0,len(res))
-	for k:=range(res){
-		keys=append(keys, k)
-	}
-	sort.Slice(keys,func(i,j int) bool{
-		if res[keys[i]] != res[keys[j]] {
-			return res[keys[i]] > res[keys[j]]
+
+	sort.Slice(keys, func(i, j int) bool {
+		if finalMap[keys[i]] != finalMap[keys[j]] {
+			return finalMap[keys[i]] > finalMap[keys[j]]
 		}
-			//tie breaker
-		return keys[i] > keys[j]
+		return keys[i] < keys[j]
 	})
-	for i:=range(keys){
-		fmt.Println(keys[i], res[keys[i]])
+
+	if K < len(keys) {
+		keys = keys[:K]
+	}
+
+	for _, k := range keys {
+		fmt.Printf("%s: %d\n", k, finalMap[k])
 	}
 	
 }
