@@ -13,10 +13,7 @@ import (
 // K -top k most frequent words
 // Overall order: MapFunc(per doc result on global kv)-> createBucket,group,reduce,combine (1time on global kv array)
 
-type freqStruct struct{
-	mu sync.Mutex
-	f map[string]int
-}
+
 //regex check to filter out non char values
 var nonAlnum = regexp.MustCompile(`[^a-zA-Z0-9\s]+`)
 type keyValue struct{
@@ -98,8 +95,9 @@ func Group(bucketsOut <-chan [][]keyValue, groups chan<-[]map[string][]int){
 // this is the customised func 
 // the user decides what how to reduce value in group. here addition
 // eg (good,1,1)-> (good,2)
-func ReduceFunc(key string, value []int) keyValue{
+func ReduceFunc(key string, value []int, wg *sync.WaitGroup) keyValue{
 	sum:=0;
+	defer wg.Done()
 	for i:=range(len(value)){
 		sum+=value[i]
 	}
@@ -109,19 +107,25 @@ func ReduceFunc(key string, value []int) keyValue{
 // this is the reducer func its take a customer reducer func to give user
 // total reduce control. its job is to reduce output of all group to a single map of key,final result
 // takes input from groups channel apply reducer and return final map
-type Reducer func(key string, value []int) keyValue
+type Reducer func(key string, value []int, wg *sync.WaitGroup) keyValue
 func Collector(reduce Reducer, groups <-chan []map[string][]int, res chan<- map[string]int, mu *sync.Mutex) {
 	defer close(res)
 	out := make(map[string]int)
 	for fg := range groups {
+		// reduce operation over every bucket
+		var wg sync.WaitGroup
 		for _, m := range fg {
-			for k, v := range m {
-				combined := reduce(k, v)
-				mu.Lock()
-				out[k] += combined.value
-				mu.Unlock()
+				for k, v := range m {
+				wg.Add(1)
+				go func(k string, v []int, wg *sync.WaitGroup){
+					combined := reduce(k, v, wg)
+					mu.Lock()
+					out[k] += combined.value
+					mu.Unlock()
+				}(k,v,&wg)		
 			}
 		}
+		wg.Wait()
 	}
 	res <- out
 }
@@ -159,7 +163,7 @@ func main(){
 	var mu sync.Mutex
 	go Collector(ReduceFunc,groups, res, &mu)
 
-	const R = 3
+	// Top-K filter
 	const K = 5
 	finalMap := <-res
 
